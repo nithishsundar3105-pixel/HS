@@ -1,8 +1,7 @@
-name: Run Python Script
+name: BSC Pool Scanner
 
 on:
-  workflow_dispatch:  # Manual execution
-
+  workflow_dispatch:
 
   push:
     branches:
@@ -21,23 +20,23 @@ jobs:
         with:
           python-version: '3.12'
 
-      - name: Install dependencies
-        run: |
-          python -m pip install --upgrade pip
-          pip install -r requirements.txt
+      - name: Upgrade pip
+        run: python -m pip install --upgrade pip
 
-      - name: Run script
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Verify API token
         env:
-            ENVIO_API_TOKEN: ${{ secrets.ENVIO_API_TOKEN }}
-        run: python3 src.py
-        
-      - name: Verify token
-        env: ENVIO_API_TOKEN: ${{ secrets.ENVIO_API_TOKEN }}
+          ENVIO_API_TOKEN: ${{ secrets.ENVIO_API_TOKEN }}
         run: |
-         if [ -n "$ENVIO_API_TOKEN" ]; then
-           echo "Token detected"
-         else
-          echo "Token missing"
-           exit 1
-         fi
-    
+          if [ -z "$ENVIO_API_TOKEN" ]; then
+            echo "ERROR: ENVIO_API_TOKEN is missing"
+            exit 1
+          fi
+          echo "ENVIO_API_TOKEN detected"
+
+      - name: Run Python script
+        env:
+          ENVIO_API_TOKEN: ${{ secrets.ENVIO_API_TOKEN }}
+        run: python3 src.py
