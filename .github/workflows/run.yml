@@ -27,4 +27,6 @@ jobs:
           pip install -r requirements.txt
 
       - name: Run script
+        env:
+            ENVIO_API_TOKEN: ${{ secrets.ENVIO_API_TOKEN }}
         run: python3 src.py
