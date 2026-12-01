@@ -30,3 +30,14 @@ jobs:
         env:
             ENVIO_API_TOKEN: ${{ secrets.ENVIO_API_TOKEN }}
         run: python3 src.py
+        
+      - name: Verify token
+        env: ENVIO_API_TOKEN: ${{ secrets.ENVIO_API_TOKEN }}
+        run: |
+         if [ -n "$ENVIO_API_TOKEN" ]; then
+           echo "Token detected"
+         else
+          echo "Token missing"
+           exit 1
+         fi
+    
