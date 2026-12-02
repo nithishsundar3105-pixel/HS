@@ -1,4 +1,4 @@
-import os, asyncio, json, urllib.request
+import os, asyncio, json, urllib.request, time
 from pathlib import Path
 from dotenv import load_dotenv
 import hypersync
@@ -29,7 +29,7 @@ USDT_TOPIC = addr_to_topic(USDT)
 def load_checkpoint():
     if CHECKPOINT_FILE.exists():
         return json.loads(CHECKPOINT_FILE.read_text())
-    return {"phase": 1, "block": 0, "pools": {}, "reserves": {}}
+    return {"phase": "1_discover", "block": 0, "pools": {}, "reserves": {}}
 
 def save_checkpoint(data):
     CHECKPOINT_FILE.write_text(json.dumps(data))
@@ -39,20 +39,19 @@ async def main():
     if not token:
         raise ValueError("Please set ENVIO_API_TOKEN in your .env file")
 
-    # The Rust client handles 429s, exponential backoff, and proactive rate limit 
-    # sleeping natively via x-ratelimit-* headers. No manual sleeps needed!
     client = hypersync.HypersyncClient(ClientConfig(
         url=BSC_URL, 
         bearer_token=token,
-        http_req_timeout_millis=60000 # Give the server plenty of time to process large chunks
+        http_req_timeout_millis=60000
     ))
     
     state = load_checkpoint()
+    start_time = time.time()
     
     # ==========================================
-    # PHASE 1: Discover Pairs
+    # PHASE 1: Discover Pairs (Forward)
     # ==========================================
-    if state["phase"] == 1:
+    if state["phase"] == "1_discover":
         print(f"--- PHASE 1: Discovering Pairs from block {state['block']} ---")
         current_block = state["block"]
         
@@ -64,7 +63,6 @@ async def main():
                 field_selection=FieldSelection(log=[LogField.TOPIC1, LogField.TOPIC2, LogField.DATA])
             )
             
-            # Fire as fast as the server allows. The Rust backend will auto-retry on 429.
             res = await client.get(query)
             
             for log in res.data.logs:
@@ -90,57 +88,85 @@ async def main():
             current_block = res.next_block
             state["block"] = current_block
             save_checkpoint(state)
-            print(f"Reached block {current_block} | Pools found: {len(state['pools'])}")
+            print(f"Reached block {current_block:,} | Pools found: {len(state['pools']):,}")
             
-        state["phase"] = 2
-        state["block"] = 0 
+        state["phase"] = "2_reserves"
         save_checkpoint(state)
 
     # ==========================================
-    # PHASE 2: Get Latest Reserves (Sync events)
+    # PHASE 2: Reverse Search for Reserves
     # ==========================================
-    if state["phase"] == 2:
-        print(f"--- PHASE 2: Fetching Reserves from block {state['block']} ---")
-        current_block = state["block"]
-        pool_addresses = list(state["pools"].keys())
+    if state["phase"] == "2_reserves":
+        print(f"--- PHASE 2: Reverse searching for reserves ---")
         
-        # Chunk addresses to avoid HTTP 413 Payload Too Large errors
-        chunk_size = 500 
+        # Filter to only pools that actually have WBNB or USDT
+        relevant_pools = [
+            addr for addr, meta in state["pools"].items() 
+            if meta["wbnb"] or meta["usdt"]
+        ]
+        pools_to_find = set(relevant_pools)
+        print(f"Total relevant pools to find: {len(pools_to_find):,}")
         
-        while current_block < TARGET_BLOCK:
-            # We query all pools in the current block window
-            for i in range(0, len(pool_addresses), chunk_size):
-                chunk = pool_addresses[i:i+chunk_size]
-                
+        current_to = TARGET_BLOCK
+        CHUNK_SIZE = 500_000  # Step backwards 500k blocks at a time
+        ADDR_BATCH = 500      # Max addresses per HTTP request to avoid 413 Payload Too Large
+        
+        while current_to > 0 and pools_to_find:
+            current_from = max(0, current_to - CHUNK_SIZE)
+            pools_list = list(pools_to_find)
+            
+            # Process in address batches to keep payload small
+            for i in range(0, len(pools_list), ADDR_BATCH):
+                batch = pools_list[i:i+ADDR_BATCH]
+                if not batch:
+                    continue
+                    
                 query = Query(
-                    from_block=current_block,
-                    to_block=TARGET_BLOCK,
-                    logs=[LogSelection(address=chunk, topics=[[TOPIC0_SYNC]])],
+                    from_block=current_from,
+                    to_block=current_to,
+                    logs=[LogSelection(address=batch, topics=[[TOPIC0_SYNC]])],
                     field_selection=FieldSelection(log=[LogField.ADDRESS, LogField.DATA])
                 )
                 
-                # No sleeps! Let it rip.
                 res = await client.get(query)
                 
+                # Because logs in a single response are ascending, the last one we see 
+                # for a specific pair is the most recent in this block range.
                 for log in res.data.logs:
                     if not log.data or len(log.data) < 130: continue
                     pair = log.address.lower()
-                    r0 = int(log.data[2:66], 16)
-                    r1 = int(log.data[66:130], 16)
-                    state["reserves"][pair] = (r0, r1)
+                    if pair in pools_to_find:
+                        r0 = int(log.data[2:66], 16)
+                        r1 = int(log.data[66:130], 16)
+                        state["reserves"][pair] = (r0, r1)
+                
+                # Remove found pools from the search list (Shrinking Search Space)
+                found_in_batch = {log.address.lower() for log in res.data.logs if log.address}
+                pools_to_find -= found_in_batch
+                
+                # EARLY EXIT: If we found all pools, break out of the address loop
+                if not pools_to_find:
+                    break
             
-            current_block = res.next_block
-            state["block"] = current_block
+            print(f"Scanned blocks {current_from:,} to {current_to:,} | Pools remaining: {len(pools_to_find):,}")
+            
+            # Save checkpoint
+            state["block"] = current_from
             save_checkpoint(state)
-            print(f"Reached block {current_block} | Reserves tracked: {len(state['reserves'])}")
             
-        state["phase"] = 3
+            # Move the window backwards
+            current_to = current_from
+            
+            # Respect the 15 RPM rate limit
+            await asyncio.sleep(4)
+            
+        state["phase"] = "3_calculate"
         save_checkpoint(state)
 
     # ==========================================
     # PHASE 3 & 4: Pricing & JSONL Export
     # ==========================================
-    print("--- PHASE 3 & 4: Fetching Price & Exporting JSONL ---")
+    print("--- PHASE 3: Fetching WBNB Price ---")
     
     wbnb_price = 600.0
     try:
@@ -159,10 +185,17 @@ async def main():
         
     print(f"WBNB Price: ${wbnb_price:.2f} | USDT Price: $1.00")
     
+    print("--- PHASE 4: Exporting to JSONL ---")
     OUTPUT_DIR.mkdir(exist_ok=True)
+    
+    total_tvl = 0.0
+    records_written = 0
     
     with open(OUTPUT_FILE, "w") as f:
         for pair_addr, meta in state["pools"].items():
+            if not meta["wbnb"] and not meta["usdt"]:
+                continue
+                
             wbnb_pool = pair_addr if meta["wbnb"] else "0x000"
             usdt_pool = pair_addr if meta["usdt"] else "0x00"
             
@@ -190,6 +223,8 @@ async def main():
                     usdt_bal = raw / 1e18
                     usdt_usd = usdt_bal * 1.0
                     cum += usdt_usd
+            
+            total_tvl += cum if isinstance(cum, float) else 0
                     
             record = {
                 "token_address": token_addr,
@@ -202,8 +237,13 @@ async def main():
                 "cumulative": cum if cum > 0 else "not applicable"
             }
             f.write(json.dumps(record) + "\n")
+            records_written += 1
             
     print(f"\n✅ Done! Data saved to {OUTPUT_FILE}")
+    print(f"📊 Total TVL: ${total_tvl:,.2f}")
+    print(f"📝 Records written: {records_written}")
+    print(f"⏱️  Total time: {time.time() - start_time:.1f}s")
+    
     if CHECKPOINT_FILE.exists():
         CHECKPOINT_FILE.unlink()
 
