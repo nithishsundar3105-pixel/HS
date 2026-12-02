@@ -2,7 +2,6 @@ name: BSC Pool Scanner
 
 on:
   workflow_dispatch:
-
   push:
     branches:
       - main
@@ -10,6 +9,10 @@ on:
 jobs:
   run:
     runs-on: ubuntu-latest
+    # GitHub Actions has a hard 6-hour (360m) timeout. 
+    # We set it to 350m so the cache can gracefully save your progress 
+    # before GitHub forcefully kills the runner.
+    timeout-minutes: 350
 
     steps:
       - name: Checkout repository
@@ -19,6 +22,18 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+
+      # RESTORE PROGRESS: Grabs the checkpoint and data folder from the previous run
+      - name: Restore previous progress
+        uses: actions/cache@v4
+        with:
+          path: |
+            checkpoint.json
+            data/
+          # Creates a unique key for this run, but falls back to the latest previous run
+          key: bsc-scanner-state-${{ github.run_id }}
+          restore-keys: |
+            bsc-scanner-state-
 
       - name: Upgrade pip
         run: python -m pip install --upgrade pip
@@ -40,3 +55,13 @@ jobs:
         env:
           ENVIO_API_TOKEN: ${{ secrets.ENVIO_API_TOKEN }}
         run: python3 src.py
+
+      # UPLOAD FINAL DATA: If the script successfully finishes, upload the JSONL 
+      # as an artifact so you can download it from the GitHub Actions UI.
+      - name: Upload final data
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bsc-pool-data
+          path: data/data.jsonl
+          retention-days: 90
